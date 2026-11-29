@@ -27,7 +27,7 @@ The animations are driven by recorded numerical simulation data, not predefined 
 
 | Scenario | 3D mission animation | Telemetry dashboard |
 | --- | --- | --- |
-| Nominal mission | [Watch video](https://drive.google.com/file/d/18u7Jg6mtSF0LwbtJbqvPL4CQdi12kVi/view?usp=drive_link) | [Watch video](https://drive.google.com/file/d/1NnR042t-Qi_eKxFjASwyI8I2eZZtYGRm/view?usp=drive_link) |
+| Nominal mission | [Watch video](https://drive.google.com/file/d/18u7Jg6mtSF0LwbtJbBqvPL4CQdi12kVi/view?usp=drive_link) | [Watch video](https://drive.google.com/file/d/18u7Jg6mtSF0LwbtJbBqvPL4CQdi12kVi/view?usp=drive_link) |
 | Wind disturbance | [Watch video](https://drive.google.com/file/d/1_pKjk1WPekQZehpmXQ5PGd3Sgazkm_66/view?usp=drive_link) | [Watch video](https://drive.google.com/file/d/1G2NijwQswXcKDce4z8vLrgzodPJQ57ZU/view?usp=drive_link) |
 | Temporary contact failure | [Watch video](https://drive.google.com/file/d/1CUV3odIkkNv9VihCF5rL6qmNM5WdmajP/view?usp=drive_link) | [Watch video](https://drive.google.com/file/d/1WgBwVtHzqzdWmc1P-XaNYEbRxl5hz9h1/view?usp=drive_link) |
 
