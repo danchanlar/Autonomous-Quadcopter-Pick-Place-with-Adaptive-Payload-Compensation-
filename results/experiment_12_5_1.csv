@@ -1,0 +1,6 @@
+Case,Scenario,Attempts,Retries,Pickup_timeouts,Mission_success,Performance_pass,Recovery,Scenario_pass,Duration_s,RMSE_m,First_detection_delay_s,Payload_loss,Ground_violation,Motor_saturation
+0,Nominal,1,0,0,1,1,NOT_REQUIRED,1,57.850000,0.035549,NaN,0,0,0
+1,Temporary contact,2,1,1,1,1,NOT_REQUIRED,1,84.700000,0.029432,20.000000,0,0,0
+2,Permanent contact,3,2,3,0,0,HOVER_VERIFIED,1,87.790000,0.072681,20.000000,0,0,0
+3,Temporary pump,2,1,1,1,1,NOT_REQUIRED,1,73.940000,0.031633,5.010000,0,0,0
+4,Permanent pump,3,2,3,0,0,HOVER_VERIFIED,1,55.230000,0.091432,5.010000,0,0,0

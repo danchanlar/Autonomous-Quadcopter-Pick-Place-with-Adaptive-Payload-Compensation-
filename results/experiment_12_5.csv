@@ -1,0 +1,6 @@
+Case,Fault,Injected,Detected,Detection_delay_s,Recovery,Hover_verified,Payload_loss,Mission_success,Final_state,Reason,Duration_s
+0,Nominal,0,0,NaN,NOT_REQUIRED,0,0,1,DONE,"",57.850000
+1,Contact unavailable,1,1,20.000000,HOVER_VERIFIED,1,0,0,RECOVERED,"Timeout in DESCEND_PICKUP",33.820000
+2,Pump unavailable,1,1,5.010000,HOVER_VERIFIED,1,0,0,RECOVERED,"Attachment timeout",22.990000
+3,Pump loss in transport,1,1,0.060000,UNRESOLVED_LOADED_OR_CLEARANCE,0,0,0,ABORT,"Insufficient holding-force reserve",24.930000
+4,Excessive wind,1,1,20.010000,FAILED_TIMEOUT,0,0,0,RECOVERY_FAILED,"Timeout in HOVER",40.020000

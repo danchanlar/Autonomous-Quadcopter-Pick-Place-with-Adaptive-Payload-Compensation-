@@ -1,0 +1,900 @@
+function results = run_autonomous_mission( ...
+    payload_true, noise_std, seed, show_plots)
+
+project_root = fileparts(fileparts(mfilename('fullpath')));
+addpath(project_root);
+addpath(fullfile(project_root,'models'));
+addpath(fullfile(project_root,'controllers'));
+addpath(fullfile(project_root,'estimation'));
+addpath(fullfile(project_root,'mission'));
+
+P = parameters();
+
+% Retain the revised acceleration limit
+P.max_acc_z = 5.0;
+
+rng(seed);
+
+%% SIMULATION PARAMETERS
+
+dt = P.dt;
+
+t = 0:dt:120;
+
+N = length(t);
+
+
+% Estimator initial conditions
+m_hat = P.m_hat_initial;
+P_cov = P.RLS_P0;
+
+% Acceleration sensor noise
+noise = noise_std*randn(1,N);
+
+%% INITIAL PHYSICAL STATE
+
+X = zeros(12,1);
+
+X(1:3) = P.home;
+
+% Initial unloaded properties
+[m_true,J_true,cog_shift] = ...
+    payload_model(payload_true,false,P);
+
+% Gripper initial conditions
+G.pressure = 0;
+G.attached = false;
+
+% Object delivery status
+delivered = false;
+
+% Fault indicator
+failed = false;
+
+% Previous acceleration
+acc_prev = zeros(3,1);
+
+% External disturbances
+F_ext = zeros(3,1);
+tau_ext = zeros(3,1);
+
+%% INITIAL MISSION STATE
+
+M.state = 'HOVER';
+M.t_enter = 0;
+
+M.start = P.home;
+M.target = P.home;
+
+M.duration = 0;
+M.settle = 0;
+M.reason = '';
+
+%% LOGGING
+
+X_log = zeros(12,N);
+
+pos_ref_log = zeros(3,N);
+eta_ref_log = zeros(3,N);
+
+mass_true_log = zeros(1,N);
+mass_hat_log = zeros(1,N);
+
+inertia_true_log = zeros(3,N);
+inertia_hat_log = zeros(3,N);
+
+pressure_log = zeros(1,N);
+force_log = zeros(1,N);
+margin_log = zeros(1,N);
+
+attached_log = zeros(1,N);
+pump_log = zeros(1,N);
+contact_log = zeros(1,N);
+supported_log = zeros(1,N);
+
+motor_log = zeros(4,N);
+thrust_log = zeros(1,N);
+
+sat_log = zeros(1,N);
+failure_log = zeros(1,N);
+
+object_log = zeros(3,N);
+
+state_log = cell(1,N);
+
+% Initial object centre position
+object_center = P.pickup_top ...
+    - [0;0;P.object_height/2];
+
+% Event times
+attachment_time = NaN;
+release_time = NaN;
+
+last_k = N;
+
+fprintf('\n--- ANKA V3 AUTONOMOUS MISSION ---\n');
+
+fprintf('t = %6.2f s: HOVER\n',0);
+
+%% MAIN SIMULATION LOOP
+
+for k = 1:N
+
+    tk = t(k);
+
+    %% 1. BODY-ORIGIN MEASUREMENT
+
+    X_body = cog_to_body_state(X,cog_shift);
+
+    eta = X_body(4:6);
+
+    R = rotation_matrix(eta(1),eta(2),eta(3));
+
+    %% 2. CONTACT AND SUPPORT DETECTION
+
+    [pickup_contact,D_pickup] = ...
+        contact_detection( ...
+            X_body,P.pickup_top,P);
+
+    [delivery_contact,D_delivery] = ...
+        contact_detection( ...
+            X_body,P.delivery_top,P);
+
+    if G.attached
+
+        % Contact remains while rigidly attached
+        contact = true;
+
+        % Payload is at a supporting platform
+        supported = pickup_contact ...
+                    || delivery_contact;
+
+    elseif delivered
+
+        contact = delivery_contact;
+        supported = delivery_contact;
+
+    else
+
+        contact = pickup_contact;
+        supported = pickup_contact;
+
+    end
+
+    %% 3. MASS ESTIMATE STABILITY
+
+    window = round(1/dt);
+
+    if k > window
+
+        recent_mass = mass_hat_log( ...
+            k-window:k-1);
+
+        mass_stable = ...
+            max(recent_mass)-min(recent_mass) ...
+            <= P.mass_stability_tol;
+
+    else
+
+        mass_stable = false;
+
+    end
+
+    %% 4. MISSION MANAGER
+
+    [M,pos_ref,vel_ref,acc_ref,pump_command] = ...
+        mission_manager( ...
+            M,X_body,G,contact,supported, ...
+            mass_stable,failed,tk,P);
+
+    % Detect a lost payload during carrying states
+    must_carry = any(strcmp(M.state,{
+        'LIFT',
+        'ESTIMATE',
+        'TRANSPORT',
+        'DESCEND_DELIVERY'
+    }));
+
+    if must_carry && ~G.attached
+
+        M.state = 'ABORT';
+        M.reason = 'Payload attachment lost';
+
+    end
+
+    %% 5. VACUUM GRIPPER UPDATE
+
+    was_attached = G.attached;
+
+    [G,F_vac,F_required,margin,failed] = ...
+        vacuum_gripper( ...
+            G,pump_command,contact,supported, ...
+            payload_true,acc_prev,eta,dt,P);
+
+    %% 6. HANDLE PAYLOAD TRANSITIONS
+
+    if ~was_attached && G.attached
+
+        attachment_time = tk;
+        fprintf('t = %6.2f s: PAYLOAD ATTACHED\n',tk);
+
+        % Loaded physical properties
+        [m_true,J_true,cog_shift] = ...
+            payload_model(payload_true,true,P);
+
+        % Preserve body-origin continuity
+        X = body_to_cog_state(X_body,cog_shift);
+
+    elseif was_attached && ~G.attached
+
+        % Recover body state using the loaded CoG
+        X_body = cog_to_body_state(X,cog_shift);
+
+        % Record actual payload position at detachment
+        R_release = rotation_matrix( ...
+            X_body(4),X_body(5),X_body(6));
+
+        object_center = X_body(1:3) ...
+            + R_release*[0;0;-P.payload_distance];
+
+        if ~failed && delivery_contact ...
+                && strcmp(M.state,'RELEASE')
+
+            delivered = true;
+            release_time = tk;
+            fprintf('t = %6.2f s: PAYLOAD RELEASED\n',tk);
+
+        else
+
+            failed = true;
+            M.state = 'ABORT';
+            M.reason = 'Unexpected detachment';
+
+        end
+
+        % Restore unloaded physical properties
+        [m_true,J_true,cog_shift] = ...
+            payload_model(payload_true,false,P);
+
+        % Preserve body-origin continuity
+        X = body_to_cog_state(X_body,cog_shift);
+
+    end
+
+    %% 7. UPDATE BODY-ORIGIN STATE
+
+    X_body = cog_to_body_state(X,cog_shift);
+
+    eta = X_body(4:6);
+
+    R = rotation_matrix(eta(1),eta(2),eta(3));
+
+    %% 8. ADAPTIVE INERTIA ESTIMATION
+
+    J_hat = inertia_estimator(m_hat,P);
+
+    %% 9. ADAPTIVE POSITION CONTROL
+
+    yaw_ref = 0;
+
+    [T_des,eta_ref] = position_controller( ...
+        X_body,pos_ref,vel_ref,acc_ref, ...
+        yaw_ref,m_hat,P);
+
+    %% 10. ATTITUDE CONTROL
+
+    tau_des = attitude_controller( ...
+        X(4:6),X(10:12),eta_ref,J_hat,P);
+
+    %% 11. MOTOR ALLOCATION
+
+    [omega_motors,saturated] = ...
+        motor_allocation(T_des,tau_des,P);
+
+    [T_actual,tau_actual] = ...
+        motor_model(omega_motors,P);
+
+    %% 12. NONLINEAR QUADCOPTER DYNAMICS
+
+    X_dot = quadcopter_dynamics( ...
+        X,T_actual,tau_actual, ...
+        m_true,J_true,F_ext,tau_ext,P);
+
+    %% 13. PAYLOAD POSITION
+
+    if G.attached
+
+        % Position relative to drone body origin
+        r_payload = [0;0;-P.payload_distance];
+
+        object_center = X_body(1:3) ...
+                        + R*r_payload;
+
+    end
+
+    %% 14. SUPERVISORY SAFETY CHECKS
+
+    % Conservative design-load estimate using
+    % maximum configured payload mass
+
+    F_design_body = R' * ...
+        (P.payload_max * ...
+        (X_dot(7:9)+[0;0;P.g]));
+
+    F_design = P.safety_factor * ...
+        (max(0,F_design_body(3)) ...
+        + norm(F_design_body(1:2)) ...
+          / P.gripper_friction);
+
+    if G.attached && ~supported ...
+            && F_vac < F_design
+
+        M.state = 'ABORT';
+        M.reason = 'Insufficient holding-force reserve';
+
+    end
+
+    if failed
+
+        M.state = 'ABORT';
+        M.reason = 'Vacuum holding failure';
+
+    end
+
+    % Ground-level violation check
+    if X_body(3) <= P.cup_offset
+
+        M.state = 'ABORT';
+        M.reason = 'Ground clearance violation';
+
+    end
+
+    %% 15. DATA LOGGING
+
+    X_log(:,k) = X_body;
+
+    pos_ref_log(:,k) = pos_ref;
+    eta_ref_log(:,k) = eta_ref;
+
+    mass_true_log(k) = m_true;
+    mass_hat_log(k) = m_hat;
+
+    inertia_true_log(:,k) = diag(J_true);
+    inertia_hat_log(:,k) = diag(J_hat);
+
+    pressure_log(k) = G.pressure;
+    force_log(k) = F_vac;
+    margin_log(k) = margin;
+
+    attached_log(k) = G.attached;
+    pump_log(k) = pump_command;
+
+    contact_log(k) = contact;
+    supported_log(k) = supported;
+
+    motor_log(:,k) = omega_motors;
+    thrust_log(k) = T_actual;
+
+    sat_log(k) = saturated;
+    failure_log(k) = failed;
+
+    object_log(:,k) = object_center;
+    state_log{k} = M.state;
+
+    %% 16. MISSION TERMINATION
+
+    if strcmp(M.state,'DONE')
+
+        last_k = k;
+
+        fprintf( ...
+            't = %6.2f s: MISSION COMPLETED\n',tk);
+
+        break;
+
+    elseif strcmp(M.state,'ABORT')
+
+        last_k = k;
+
+        fprintf( ...
+            't = %6.2f s: MISSION ABORTED\n',tk);
+
+        fprintf('Reason: %s\n',M.reason);
+
+        break;
+
+    end
+
+    %% 17. ONLINE MASS ESTIMATION
+
+    az_measured = X_dot(9) + noise(k);
+
+    [m_hat,P_cov] = mass_estimator_rls( ...
+        T_actual,az_measured, ...
+        X(4),X(5),m_hat,P_cov,P);
+
+    %% 18. NUMERICAL INTEGRATION
+
+    acc_prev = X_dot(7:9);
+
+    X = X + dt*X_dot;
+
+end
+
+%% TRIM SIMULATION DATA
+
+idx = 1:last_k;
+
+t = t(idx);
+
+X_log = X_log(:,idx);
+
+pos_ref_log = pos_ref_log(:,idx);
+eta_ref_log = eta_ref_log(:,idx);
+
+mass_true_log = mass_true_log(idx);
+mass_hat_log = mass_hat_log(idx);
+
+inertia_true_log = inertia_true_log(:,idx);
+inertia_hat_log = inertia_hat_log(:,idx);
+
+pressure_log = pressure_log(idx);
+force_log = force_log(idx);
+margin_log = margin_log(idx);
+
+attached_log = attached_log(idx);
+pump_log = pump_log(idx);
+
+contact_log = contact_log(idx);
+supported_log = supported_log(idx);
+
+motor_log = motor_log(:,idx);
+thrust_log = thrust_log(idx);
+
+sat_log = sat_log(idx);
+failure_log = failure_log(idx);
+
+object_log = object_log(:,idx);
+state_log = state_log(idx);
+
+%% PERFORMANCE EVALUATION
+
+position_error = pos_ref_log-X_log(1:3,:);
+
+RMSE = sqrt(mean(position_error.^2,2));
+
+RMSE_3D = sqrt(mean( ...
+    sum(position_error.^2,1)));
+
+mass_RMSE = sqrt(mean( ...
+    (mass_true_log-mass_hat_log).^2));
+
+final_position_error = ...
+    norm(X_log(1:3,end)-P.home);
+
+final_velocity = norm(X_log(7:9,end));
+
+delivery_target = P.delivery_top ...
+    - [0;0;P.object_height/2];
+
+if delivered
+    delivery_error = norm(object_log(:,end)-delivery_target);
+else
+    delivery_error = NaN;
+end
+
+flight_loaded = attached_log ...
+                & ~supported_log;
+
+attachment_events = sum( ...
+    diff([0,attached_log]) == 1);
+
+release_events = sum( ...
+    diff([0,attached_log]) == -1);
+
+mission_success = strcmp(M.state,'DONE') ...
+                  && delivered ...
+                  && ~G.attached ...
+                  && sum(failure_log)==0;
+
+%% NUMERICAL RESULTS
+
+fprintf('\n--- EXPERIMENT 11 RESULTS ---\n');
+
+fprintf('Final mission state: %s\n',M.state);
+
+fprintf('Mission duration: %.4f s\n',t(end));
+
+fprintf('Payload mass: %.4f kg\n',payload_true);
+
+fprintf('Attachment time: %.4f s\n',attachment_time);
+
+fprintf('Release time: %.4f s\n',release_time);
+
+fprintf('Attachment events: %d\n',attachment_events);
+fprintf('Release events: %d\n',release_events);
+
+fprintf('\nFLIGHT PERFORMANCE\n');
+
+fprintf('X RMSE: %.6f m\n',RMSE(1));
+fprintf('Y RMSE: %.6f m\n',RMSE(2));
+fprintf('Z RMSE: %.6f m\n',RMSE(3));
+
+fprintf('3D RMSE: %.6f m\n',RMSE_3D);
+
+fprintf('Final position error: %.6f m\n', ...
+        final_position_error);
+
+fprintf('Final velocity: %.6f m/s\n', ...
+        final_velocity);
+
+fprintf('Mass estimation RMSE: %.6f kg\n', ...
+        mass_RMSE);
+
+fprintf('\nGRIPPER PERFORMANCE\n');
+
+fprintf('Maximum vacuum pressure: %.4f kPa\n', ...
+        max(pressure_log)/1000);
+
+fprintf('Maximum suction force: %.6f N\n', ...
+        max(force_log));
+
+if any(flight_loaded)
+
+    fprintf('Minimum airborne holding margin: %.6f N\n', ...
+            min(margin_log(flight_loaded)));
+
+end
+
+fprintf('Suction failures: %d\n',sum(failure_log));
+
+fprintf('Delivery position error: %.6f m\n', ...
+        delivery_error);
+
+fprintf('Motor saturation samples: %d\n', ...
+        sum(sat_log));
+
+fprintf('Maximum motor speed: %.6f rad/s\n', ...
+        max(motor_log(:)));
+
+fprintf('Final estimated mass: %.6f kg\n', ...
+        mass_hat_log(end));
+
+fprintf('Final vacuum pressure: %.6f kPa\n', ...
+        pressure_log(end)/1000);
+
+fprintf('\n');
+
+if mission_success
+
+    fprintf('AUTONOMOUS MISSION: SUCCESS\n');
+
+else
+
+    fprintf('AUTONOMOUS MISSION: FAILED\n');
+    fprintf('Reason: %s\n',M.reason);
+
+end
+
+
+%% RETURN EXPERIMENT RESULTS
+
+results.payload = payload_true;
+
+results.noise_std = noise_std;
+
+results.seed = seed;
+
+results.success = mission_success;
+
+results.final_state = M.state;
+
+results.abort_reason = M.reason;
+
+results.duration = t(end);
+
+results.RMSE_x = RMSE(1);
+results.RMSE_y = RMSE(2);
+results.RMSE_z = RMSE(3);
+
+results.RMSE_3D = RMSE_3D;
+
+results.mass_RMSE = mass_RMSE;
+
+results.final_position_error = final_position_error;
+
+results.final_velocity = final_velocity;
+
+results.delivery_error = delivery_error;
+
+results.attachment_time = attachment_time;
+
+results.release_time = release_time;
+
+results.attachment_events = attachment_events;
+
+results.release_events = release_events;
+
+results.suction_failures = sum(failure_log);
+
+results.motor_saturation = sum(sat_log);
+
+results.max_motor_speed = max(motor_log(:));
+
+results.max_thrust = max(thrust_log);
+
+results.max_pressure = max(pressure_log);
+
+results.final_mass = mass_hat_log(end);
+
+results.final_mass_error = ...
+    abs(mass_true_log(end)-mass_hat_log(end));
+
+if any(flight_loaded)
+
+    results.min_holding_margin = ...
+        min(margin_log(flight_loaded));
+
+else
+
+    results.min_holding_margin = NaN;
+
+end
+
+if any(attached_log)
+
+    idx_loaded = logical(attached_log);
+
+    results.loaded_mass_RMSE = sqrt(mean( ...
+        (mass_true_log(idx_loaded) ...
+        - mass_hat_log(idx_loaded)).^2));
+
+else
+
+    results.loaded_mass_RMSE = NaN;
+
+end
+
+% Independent performance criteria
+results.performance_pass = ...
+    mission_success ...
+    && attachment_events == 1 ...
+    && release_events == 1 ...
+    && final_position_error < 0.05 ...
+    && final_velocity < 0.05 ...
+    && delivery_error < 0.04 ...
+    && results.min_holding_margin >= 0 ...
+    && results.motor_saturation == 0;
+
+% Preserve simulation data for future animation
+results.t = t;
+results.X = X_log;
+results.reference = pos_ref_log;
+results.object = object_log;
+results.attached = attached_log;
+results.pressure = pressure_log;
+results.motor_speeds = motor_log;
+results.thrust = thrust_log;
+results.mass_true = mass_true_log;
+results.mass_estimated = mass_hat_log;
+results.states = state_log;
+
+% Report validation consistently in both plotting and batch modes.
+if results.performance_pass
+    fprintf('\nAUTONOMOUS MISSION TESTS PASSED.\n');
+else
+    fprintf('\nAUTONOMOUS MISSION PERFORMANCE CRITERIA NOT MET.\n');
+end
+
+% Skip figures during batch experiments
+if ~show_plots
+
+    return;
+
+end
+
+
+%% FIGURE 1: COMPLETE 3D MISSION
+
+figure;
+
+plot3(X_log(1,:),X_log(2,:),X_log(3,:), ...
+      'b','LineWidth',2);
+
+hold on;
+
+plot3(pos_ref_log(1,:), ...
+      pos_ref_log(2,:), ...
+      pos_ref_log(3,:), ...
+      'k--','LineWidth',1.2);
+
+plot3(object_log(1,:), ...
+      object_log(2,:), ...
+      object_log(3,:), ...
+      'r','LineWidth',2);
+
+plot3(P.home(1),P.home(2),P.home(3), ...
+      'go','MarkerSize',9,'LineWidth',2);
+
+xlabel('X (m)');
+ylabel('Y (m)');
+zlabel('Z (m)');
+
+title('ANKA V3 - Autonomous Pick and Place');
+
+legend('Drone','Reference','Payload','Home');
+
+grid on;
+view(3);
+
+%% FIGURE 2: POSITION TRACKING
+
+figure;
+
+names = {'X','Y','Z'};
+
+for i = 1:3
+
+    subplot(3,1,i);
+
+    plot(t,pos_ref_log(i,:), ...
+         'k--','LineWidth',1.3);
+
+    hold on;
+
+    plot(t,X_log(i,:), ...
+         'b','LineWidth',1.5);
+
+    ylabel([names{i},' (m)']);
+
+    legend('Reference','Actual');
+
+    grid on;
+
+end
+
+xlabel('Time (s)');
+
+%% FIGURE 3: MASS AND INERTIA
+
+figure;
+
+subplot(3,1,1);
+
+plot(t,mass_true_log,'b','LineWidth',2);
+hold on;
+plot(t,mass_hat_log,'r--','LineWidth',1.5);
+
+ylabel('Mass (kg)');
+legend('Actual','Estimated');
+title('Adaptive Parameter Estimation');
+grid on;
+
+subplot(3,1,2);
+
+plot(t,inertia_true_log(1,:),'b','LineWidth',2);
+hold on;
+plot(t,inertia_hat_log(1,:),'r--','LineWidth',1.5);
+
+ylabel('Ix (kg*m^2)');
+legend('Actual','Estimated');
+grid on;
+
+subplot(3,1,3);
+
+plot(t,inertia_true_log(2,:),'b','LineWidth',2);
+hold on;
+plot(t,inertia_hat_log(2,:),'r--','LineWidth',1.5);
+
+ylabel('Iy (kg*m^2)');
+xlabel('Time (s)');
+legend('Actual','Estimated');
+grid on;
+
+%% FIGURE 4: GRIPPER PHYSICS
+
+figure;
+
+subplot(4,1,1);
+
+plot(t,pressure_log/1000, ...
+     'b','LineWidth',1.5);
+
+ylabel('Pressure (kPa)');
+title('Autonomous Vacuum Gripper');
+grid on;
+
+subplot(4,1,2);
+
+plot(t,force_log,'b','LineWidth',1.5);
+
+ylabel('Suction (N)');
+grid on;
+
+subplot(4,1,3);
+
+plot(t,margin_log,'b','LineWidth',1.5);
+hold on;
+plot(t,zeros(size(t)),'k--');
+
+ylabel('Margin (N)');
+grid on;
+
+subplot(4,1,4);
+
+stairs(t,attached_log,'g','LineWidth',1.5);
+hold on;
+stairs(t,pump_log,'b--','LineWidth',1.2);
+
+ylabel('State');
+xlabel('Time (s)');
+legend('Attached','Pump');
+
+ylim([-0.1,1.1]);
+grid on;
+
+%% FIGURE 5: MISSION STATES
+
+figure;
+
+states = {
+    'HOVER',
+    'APPROACH',
+    'DESCEND_PICKUP',
+    'GRIP',
+    'LIFT',
+    'ESTIMATE',
+    'TRANSPORT',
+    'DESCEND_DELIVERY',
+    'RELEASE',
+    'ASCEND',
+    'RETURN',
+    'FINAL_HOVER',
+    'DONE',
+    'ABORT'
+};
+
+state_id = zeros(size(t));
+
+for k = 1:length(t)
+
+    state_id(k) = find(strcmp( ...
+        states,state_log{k}),1);
+
+end
+
+stairs(t,state_id,'b','LineWidth',2);
+
+set(gca,'YTick',1:length(states));
+set(gca,'YTickLabel',states);
+
+ylim([0.5,length(states)+0.5]);
+
+xlabel('Time (s)');
+ylabel('Mission state');
+
+title('Feedback-Driven Mission State Machine');
+
+grid on;
+
+%% FIGURE 6: MOTOR PERFORMANCE
+
+figure;
+
+subplot(2,1,1);
+
+plot(t,motor_log','LineWidth',1.3);
+
+ylabel('Motor speed (rad/s)');
+legend('M1','M2','M3','M4');
+grid on;
+
+subplot(2,1,2);
+
+plot(t,thrust_log,'LineWidth',1.5);
+
+ylabel('Thrust (N)');
+xlabel('Time (s)');
+grid on;
+
+end % run_autonomous_mission

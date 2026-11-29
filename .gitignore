@@ -1,0 +1,23 @@
+# GNU Octave temporary files
+octave-workspace
+*.asv
+*.bak
+*.tmp
+*~
+
+# Windows temporary files
+Thumbs.db
+Desktop.ini
+
+# IDE files
+.vscode/
+.idea/
+
+# Credentials
+.env
+*.pem
+*.key
+
+# Intermediate experimental checkpoints
+results/experiment_12_4_checkpoint.mat
+results/experiment_12_6/checkpoint.mat
